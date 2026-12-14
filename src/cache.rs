@@ -1,8 +1,8 @@
-//! Content-addressed file reports shared across checkpoints.
+//! Content-addressed file facts shared across checkpoints.
 use crate::{Analyzer, File, Language};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub struct Cache {
@@ -18,8 +18,10 @@ impl Cache {
         for input in [
             include_str!("../Cargo.lock"),
             include_str!("lib.rs"),
-            include_str!("syntax.rs"),
-            include_str!("flow.rs"),
+            include_str!("ir.rs"),
+            include_str!("frontend/mod.rs"),
+            include_str!("frontend/cfg.rs"),
+            include_str!("frontend/cfg/bindings.rs"),
             include_str!("cache.rs"),
         ] {
             version.update(input.as_bytes());
@@ -34,45 +36,50 @@ impl Cache {
         language: Language,
         source: &str,
     ) -> Result<File, String> {
+        let key = self.key(language, source);
+        let entry = self.directory.join(format!("{key}.lens"));
+        if let Some(mut file) = load(&entry, key)? {
+            file.path = path.to_owned();
+            return Ok(file);
+        }
+        let file = analyzer.analyze(path, language, source)?;
+        self.store(&entry, key, &file)
+            .map_err(|e| format!("{}: {e}", entry.display()))?;
+        Ok(file)
+    }
+
+    fn key(&self, language: Language, source: &str) -> blake3::Hash {
         let mut hash = self.version.clone();
         hash.update(match language {
             Language::Python => b"python\0",
+            Language::Rust => b"rust\0",
             Language::Cpp => b"cpp\0",
         });
         hash.update(source.as_bytes());
-        let key = hash.finalize();
-        let entry = self.directory.join(format!("{key}.lens"));
-        match fs::read(&entry) {
-            Ok(bytes) => {
-                if let Some(mut file) = decode(&bytes, key) {
-                    file.path = path.to_owned();
-                    return Ok(file);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", entry.display())),
-        }
-        let file = analyzer.analyze(path, language, source)?;
-        // Aggregation needs exact counts omitted from public JSON.
-        let totals: Vec<_> = file
-            .functions
-            .iter()
-            .filter_map(|f| f.state.as_ref())
-            .map(|s| (s.live_total, s.branch_total))
-            .collect();
-        let payload =
-            serde_json::to_vec(&(&file, totals)).map_err(|e| e.to_string())?;
-        let write = || -> io::Result<()> {
-            let mut temp = NamedTempFile::new_in(&self.directory)?;
-            temp.write_all(
-                blake3::keyed_hash(key.as_bytes(), &payload).as_bytes(),
-            )?;
-            temp.write_all(&payload)?;
-            temp.persist(&entry)?;
-            Ok(())
-        };
-        write().map_err(|e| format!("{}: {e}", entry.display()))?;
-        Ok(file)
+        hash.finalize()
+    }
+
+    fn store(
+        &self,
+        entry: &Path,
+        key: blake3::Hash,
+        file: &File,
+    ) -> io::Result<()> {
+        let payload = serde_json::to_vec(file)?;
+        let digest = blake3::keyed_hash(key.as_bytes(), &payload);
+        let mut temp = NamedTempFile::new_in(&self.directory)?;
+        temp.write_all(digest.as_bytes())?;
+        temp.write_all(&payload)?;
+        temp.persist(entry)?;
+        Ok(())
+    }
+}
+
+fn load(entry: &Path, key: blake3::Hash) -> Result<Option<File>, String> {
+    match fs::read(entry) {
+        Ok(bytes) => Ok(decode(&bytes, key)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", entry.display())),
     }
 }
 
@@ -81,11 +88,5 @@ fn decode(bytes: &[u8], key: blake3::Hash) -> Option<File> {
     if digest != blake3::keyed_hash(key.as_bytes(), payload).as_bytes() {
         return None;
     }
-    let (mut file, totals): (File, Vec<(usize, usize)>) =
-        serde_json::from_slice(payload).ok()?;
-    let mut counts = totals.into_iter();
-    for state in file.functions.iter_mut().filter_map(|f| f.state.as_mut()) {
-        (state.live_total, state.branch_total) = counts.next()?;
-    }
-    Some(file)
+    serde_json::from_slice(payload).ok()
 }

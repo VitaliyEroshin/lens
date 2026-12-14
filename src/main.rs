@@ -1,6 +1,5 @@
-use lens::{Analyzer, Language, cache::Cache, summarize};
+use lens::{Analyzer, File, Language, cache::Cache, report::Report};
 use rayon::prelude::*;
-use serde::Serialize;
 use std::io::Write;
 use std::{
     env, fs, io,
@@ -13,10 +12,7 @@ fn collect(path: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if !matches!(
-                entry.file_name().to_str(),
-                Some(".git" | ".venv" | "__pycache__" | "target")
-            ) {
+            if !ignored(&entry) {
                 collect(&entry.path(), paths)?;
             }
         } else if kind.is_file() && Language::from_path(&entry.path()).is_some()
@@ -27,73 +23,90 @@ fn collect(path: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
-struct Report {
-    summary: lens::Summary,
-    files: Vec<lens::File>,
+fn ignored(entry: &fs::DirEntry) -> bool {
+    matches!(
+        entry.file_name().to_str(),
+        Some(".git" | ".venv" | "__pycache__" | "target")
+    )
 }
 
-fn run(
+fn sources(
     path: &Path,
     python_only: bool,
-    summary_only: bool,
-    cache_dir: Option<PathBuf>,
-) -> Result<(), String> {
-    let mut paths = Vec::new();
-    let base = if path.is_dir() {
-        collect(path, &mut paths)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if python_only {
-            paths.retain(|p| Language::from_path(p) == Some(Language::Python));
-        }
-        paths.sort();
-        path
-    } else {
+) -> Result<(&Path, Vec<PathBuf>), String> {
+    if !path.is_dir() {
         if python_only && Language::from_path(path) != Some(Language::Python) {
             return Err(format!("expected Python source: {}", path.display()));
         }
-        paths.push(path.to_owned());
-        path.parent().unwrap_or(Path::new(""))
-    };
-    let cache = cache_dir
-        .map(Cache::open)
-        .transpose()
-        .map_err(|e| format!("cache: {e}"))?;
+        let base = path.parent().unwrap_or(Path::new(""));
+        return Ok((base, vec![path.to_owned()]));
+    }
+    let mut paths = Vec::new();
+    collect(path, &mut paths)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if python_only {
+        paths.retain(|p| Language::from_path(p) == Some(Language::Python));
+    }
+    paths.sort();
+    Ok((path, paths))
+}
+
+fn read_source(path: &Path) -> Result<(Language, String), String> {
+    let language = Language::from_path(path)
+        .ok_or_else(|| format!("unsupported source: {}", path.display()))?;
+    let source = fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((language, source))
+}
+
+fn analyze_file(
+    analyzer: &mut Analyzer,
+    file: &Path,
+    base: &Path,
+    cache: Option<&Cache>,
+) -> Result<File, String> {
+    let (language, source) = read_source(file)?;
+    let relative = file.strip_prefix(base).unwrap_or(file).to_string_lossy();
+    match cache {
+        Some(cache) => cache.analyze(analyzer, &relative, language, &source),
+        None => analyzer.analyze(&relative, language, &source),
+    }
+}
+
+fn analyze_files(
+    base: &Path,
+    paths: &[PathBuf],
+    cache: Option<&Cache>,
+) -> Result<Vec<File>, String> {
     let analyze = |analyzer: &mut Analyzer, file: &PathBuf| {
-        let language = Language::from_path(file)
-            .ok_or_else(|| format!("unsupported source: {}", file.display()))?;
-        let source = fs::read_to_string(file)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-        let relative =
-            file.strip_prefix(base).unwrap_or(file).to_string_lossy();
-        match &cache {
-            Some(cache) => {
-                cache.analyze(analyzer, &relative, language, &source)
-            }
-            None => analyzer.analyze(&relative, language, &source),
-        }
+        analyze_file(analyzer, file, base, cache)
     };
-    let files = if paths.len() <= 1 {
-        let mut analyzer = Analyzer::default();
-        paths
-            .iter()
-            .map(|file| analyze(&mut analyzer, file))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
+    match paths {
+        [] => Ok(Vec::new()),
+        [file] => Ok(vec![analyze(&mut Analyzer::default(), file)?]),
         // Preserve sorted order for both output and the first reported error.
-        paths
+        _ => paths
             .par_iter()
             .map_init(Analyzer::default, analyze)
             .collect::<Vec<_>>()
             .into_iter()
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let summary = summarize(&files);
+            .collect(),
+    }
+}
+
+fn snapshot(path: &Path, options: Options) -> Result<(), String> {
+    let (base, paths) = sources(path, options.python_only)?;
+    let cache = options
+        .cache_dir
+        .map(Cache::open)
+        .transpose()
+        .map_err(|e| format!("cache: {e}"))?;
+    let files = analyze_files(base, &paths, cache.as_ref())?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    if summary_only {
-        serde_json::to_writer_pretty(&mut stdout, &summary)
+    if options.summary {
+        serde_json::to_writer_pretty(&mut stdout, &lens::summarize(&files))
     } else {
-        serde_json::to_writer_pretty(&mut stdout, &Report { summary, files })
+        serde_json::to_writer_pretty(&mut stdout, &Report::new(&files))
     }
     .map_err(|e| e.to_string())?;
     writeln!(stdout)
@@ -105,21 +118,12 @@ fn checkpoints(paths: &[PathBuf]) -> Result<(), String> {
     let mut analyzer = lens::RevisionAnalyzer::default();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for path in paths {
-        let language = Language::from_path(path)
-            .ok_or_else(|| format!("unsupported source: {}", path.display()))?;
-        let source = fs::read_to_string(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (language, source) = read_source(path)?;
         let file =
             analyzer.analyze(&path.to_string_lossy(), language, &source)?;
-        let summary = summarize(std::slice::from_ref(&file));
-        serde_json::to_writer(
-            &mut stdout,
-            &Report {
-                summary,
-                files: vec![file],
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let report = Report::new(std::slice::from_ref(&file));
+        serde_json::to_writer(&mut stdout, &report)
+            .map_err(|e| e.to_string())?;
         writeln!(stdout)
             .and_then(|_| stdout.flush())
             .map_err(|e| e.to_string())?;
@@ -127,59 +131,85 @@ fn checkpoints(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let mut python_only = false;
-    let mut summary = false;
+const USAGE: &str = concat!(
+    "Usage: lens [--summary] [--python-only] [--cache-dir DIR] PATH\n",
+    "       lens --checkpoints FILE...\n",
+    "Measure a Python, C++ or Rust file or directory and print JSON.",
+);
+
+#[derive(Default)]
+struct Options {
+    python_only: bool,
+    summary: bool,
+    cache_dir: Option<PathBuf>,
+}
+
+enum Command {
+    Help,
+    Snapshot(PathBuf, Options),
+    Checkpoints(Vec<PathBuf>),
+}
+
+fn parse_args() -> Result<Command, ()> {
+    let mut options = Options::default();
     let mut paths = Vec::new();
     let mut sequence = false;
-    let mut cache_dir = None;
-    const USAGE: &str = concat!(
-        "Usage: lens [--summary] [--python-only] [--cache-dir DIR] PATH\n",
-        "       lens --checkpoints FILE...\n",
-        "Measure a Python or C++ file or directory and print JSON.",
-    );
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("-h" | "--help") => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
+            Some("-h" | "--help") => return Ok(Command::Help),
             Some("--checkpoints") => sequence = true,
-            Some("--python-only") => python_only = true,
-            Some("--summary") => summary = true,
+            Some("--python-only") => options.python_only = true,
+            Some("--summary") => options.summary = true,
             Some("--cache-dir") => {
-                let Some(dir) = args.next() else {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                };
-                cache_dir = Some(PathBuf::from(dir));
+                options.cache_dir = Some(args.next().ok_or(())?.into())
             }
-            Some(s) if s.starts_with('-') => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
+            Some(s) if s.starts_with('-') => return Err(()),
             _ => paths.push(PathBuf::from(arg)),
         }
     }
-    let result = if sequence
-        && !python_only
-        && !paths.is_empty()
-        && !summary
-        && cache_dir.is_none()
-    {
-        checkpoints(&paths)
-    } else if !sequence && paths.len() == 1 {
-        run(&paths[0], python_only, summary, cache_dir)
-    } else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("lens: {message}");
-            ExitCode::FAILURE
+    options.command(paths, sequence)
+}
+
+impl Options {
+    fn command(
+        self,
+        mut paths: Vec<PathBuf>,
+        sequence: bool,
+    ) -> Result<Command, ()> {
+        if sequence {
+            if self.python_only
+                || self.summary
+                || self.cache_dir.is_some()
+                || paths.is_empty()
+            {
+                return Err(());
+            }
+            Ok(Command::Checkpoints(paths))
+        } else if paths.len() == 1 {
+            Ok(Command::Snapshot(paths.remove(0), self))
+        } else {
+            Err(())
         }
     }
+}
+
+fn main() -> ExitCode {
+    let result = match parse_args() {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Snapshot(path, options)) => snapshot(&path, options),
+        Ok(Command::Checkpoints(paths)) => checkpoints(&paths),
+        Err(()) => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(message) = result {
+        eprintln!("lens: {message}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

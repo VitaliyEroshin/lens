@@ -1,6 +1,6 @@
 # Lens
 
-Lens is a Rust library and CLI for measuring Python and C++ source snapshots.
+Lens is a Rust library and CLI for measuring Python, C++ and Rust snapshots.
 The binary reads UTF-8 files or directories and emits JSON. It runs locally
 without Python. From the repository root, use a recent stable Rust toolchain.
 
@@ -8,6 +8,7 @@ without Python. From the repository root, use a recent stable Rust toolchain.
 cargo build --release --locked
 ./target/release/lens tests/fixtures/mixed
 ./target/release/lens --summary tests/fixtures
+./target/release/lens --summary src
 cargo fmt --all -- --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
@@ -24,16 +25,17 @@ An individual file is analyzed serially.
 
 Directory traversal skips symlinks, Git metadata,
 virtual environments named `.venv`, Python caches and Cargo target directories.
-It accepts `.py`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hh`, `.hpp` and `.hxx`.
+It accepts `.rs`, `.py`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hh`, `.hpp` and `.hxx`.
 An unreadable file or syntax error stops the snapshot with a diagnostic.
 Tree-sitter checks grammar, with an additional check for empty Python suites.
 It does not compile programs or preprocess C++.
 
 ## Repeated snapshots
 
-Pass the same cache directory to reuse complete file measurements across runs.
+Pass the same cache directory to reuse per-file IR across runs.
 The directory can be shared by parallel workers. Cache entries are keyed by
-source bytes, language, analyzer sources and Cargo.lock. Lens reads the file
+source bytes, language, extraction code and Cargo.lock. Changing a formula
+in `metrics.rs` reuses the same facts. Lens reads the file
 on each run, so edits with unchanged size and timestamps are detected.
 A rename reuses the measurements with the current path. Corrupt entries
 are rebuilt. The cache grows with distinct versions and can be removed between
@@ -60,14 +62,52 @@ tree. Switching languages starts a fresh parse.
 ## Library
 
 ```rust
-use lens::{Analyzer, Language, summarize};
+use lens::{Analyzer, Language, metrics, summarize};
 
 let mut analyzer = Analyzer::default();
 let file = analyzer.analyze("f.py", Language::Python, "def f(x): return x + 1")?;
-let summary = summarize(&[file]);
+assert_eq!(metrics::cc(&file.functions[0]), 1);
+let files = [file];
+assert_eq!(metrics::exceptions_verbosity(&files), Some(0.0));
+let summary = summarize(&files);
 assert_eq!(summary.functions, 1);
 Ok::<(), String>(())
 ```
+
+`Analyzer::analyze` and `RevisionAnalyzer::analyze` return [IR](src/ir.rs).
+The [frontend](src/frontend/mod.rs) builds a [control-flow graph](src/frontend/cfg.rs)
+directly for each supported function. Node IDs index `cfg.nodes`. Variable IDs
+index `cfg.locals` and exclude parameters. Node spans are byte ranges into
+the normalized source. An empty function has a graph with no entry.
+Unsupported control flow yields `cfg: None`.
+
+[Structural metrics](src/metrics.rs) read facts without running data-flow
+analysis. [Liveness](src/metrics/liveness.rs) runs on demand and returns
+counts over reachable nodes. Reuse its result for several measurements.
+
+```rust
+use lens::{Analyzer, Language, metrics};
+
+let source = "fn f() -> i32 { let x = 1; x }";
+let file = Analyzer::default().analyze("f.rs", Language::Rust, source)?;
+let f = &file.functions[0];
+assert_eq!(metrics::cc(f), 1);
+if let Some(live) = metrics::liveness(f) {
+    assert_eq!(metrics::dead_stores(&live), 0);
+    assert_eq!(metrics::live_variable_pressure(&live), Some(0.5));
+}
+Ok::<(), String>(())
+```
+
+Use `metrics::pooled_liveness(&files)` to combine counts across functions.
+Both `summarize` and `report::Report::new` include liveness. The full report
+uses the same results for per-function metrics and snapshot totals.
+Serializing the IR directly preserves the graphs for later measurements.
+The CLI reports retain the derived `state` fields and omit graphs.
+
+To add a metric based on existing facts, write a function in `metrics.rs`,
+test it with a small IR in `tests/metrics.rs` and add it to the relevant
+output in [report.rs](src/report.rs).
 
 Reuse one analyzer across files. The full report includes the summary, each
 relative path, and named functions with one-based source ranges. The
@@ -93,6 +133,26 @@ relative path, and named functions with one-based source ranges. The
 - `exceptions_sloc` counts lines in exception headers, raises and throws.
   `exceptions_verbosity` divides by file SLOC across the snapshot.
 
+## Rust
+
+Lens reads source before macro expansion. It counts named functions with a
+body, including methods and trait defaults. Inline modules, traits and impl
+types qualify names. Closure bodies contribute text but no decisions, calls
+or exits to the enclosing function. Macro invocations are not calls.
+
+Each non-wildcard match arm contributes one decision, plus one per guard.
+`if`, `let ... else`, `for`, `while`, `&&`, `||` and `?` add decisions.
+An unconditional `loop` adds a loop only. Propagation with `?` counts as a
+possible exit. Tail expressions are implicit returns and add no exit.
+Rust has no exception syntax counted by `exceptions_sloc`. Its zero value
+does not measure how much code handles errors.
+
+Rust flow analysis supports direct bindings, assignments, statement-level
+branches and loops. For a standalone `?` expression or a direct initializer
+like `let x = read()?`, only success reaches the next node. Nested propagation,
+pattern conditions, match, macros, closures and shadowed locals can leave
+`state` unavailable.
+
 ## Local state
 
 The control-flow graph models statements, branch conditions, loop edges,
@@ -107,7 +167,7 @@ live_in[s]  = uses[s] ∪ (live_out[s] − definitions[s])
 
 - `live_variable_pressure` averages the size of live_out across reachable nodes.
 - `branch_state_pressure` averages the size of live_in ∩ live_out across
-  reachable if and loop tests. Line wrapping has no weight.
+  reachable branch tests, including Rust propagation. Line wrapping has no weight.
 - `dead_stores` counts local definitions whose value is absent from live_out.
   An unused value can still have side effects during initialization.
 

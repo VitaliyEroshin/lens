@@ -1,18 +1,14 @@
 use lens::{
     Analyzer,
     Language::{Cpp, Python},
-    State, summarize,
+    metrics::*,
+    summarize,
 };
 use std::process::Command;
 
-fn python(source: &str) -> State {
-    Analyzer::default()
-        .analyze("f.py", Python, source)
-        .unwrap()
-        .functions
-        .remove(0)
-        .state
-        .unwrap()
+fn python(source: &str) -> Liveness {
+    let file = Analyzer::default().analyze("f.py", Python, source).unwrap();
+    liveness(&file.functions[0]).unwrap()
 }
 
 #[test]
@@ -30,22 +26,18 @@ fn formatting_does_not_change_liveness() {
     return 0",
     );
     assert_eq!(a.statements, 4);
-    assert_eq!(a.live_variable_pressure, Some(0.5));
-    assert_eq!(a.branch_state_pressure, Some(1.0));
+    assert_eq!(live_variable_pressure(&a), Some(0.5));
+    assert_eq!(branch_state_pressure(&a), Some(1.0));
+    assert_eq!(a, b);
     assert_eq!(
-        serde_json::to_value(a).unwrap(),
-        serde_json::to_value(b).unwrap()
-    );
-    assert_eq!(
-        python(
+        branch_state_pressure(&python(
             "def f(x):
     y=x
     if (
         y
     ): return 1
     return 0"
-        )
-        .branch_state_pressure,
+        )),
         Some(0.0)
     );
 }
@@ -64,10 +56,10 @@ fn overwrites_kill_old_values_in_both_languages() {
         ),
     ] {
         let file = analyzer.analyze("f", lang, code).unwrap();
-        let state = file.functions[0].state.as_ref().unwrap();
-        assert_eq!(state.branch_state_pressure, Some(0.0));
-        assert_eq!(state.dead_stores, 1);
-        assert_eq!(state.live_variable_pressure, Some(0.2));
+        let state = liveness(&file.functions[0]).unwrap();
+        assert_eq!(branch_state_pressure(&state), Some(0.0));
+        assert_eq!(dead_stores(&state), 1);
+        assert_eq!(live_variable_pressure(&state), Some(0.2));
     }
 }
 
@@ -84,11 +76,11 @@ fn joins_consider_all_alternatives_and_early_returns() {
     );
     assert_eq!(state.branches, 2);
     assert_eq!(state.statements, 7);
-    assert_eq!(state.dead_stores, 1);
-    assert_eq!(state.branch_state_pressure, Some(0.0));
+    assert_eq!(dead_stores(&state), 1);
+    assert_eq!(branch_state_pressure(&state), Some(0.0));
     let state = python("def f(x):\n    a=1\n    if x: a=2\n    return a");
-    assert_eq!(state.dead_stores, 0);
-    assert_eq!(state.branch_state_pressure, Some(1.0));
+    assert_eq!(dead_stores(&state), 0);
+    assert_eq!(branch_state_pressure(&state), Some(1.0));
 }
 
 #[test]
@@ -102,8 +94,8 @@ fn loop_back_edge_keeps_a_value_live_until_the_next_iteration() {
         n-=1
     return 0",
     );
-    assert_eq!(state.dead_stores, 0);
-    assert_eq!(state.branch_state_pressure, Some(1.0));
+    assert_eq!(dead_stores(&state), 0);
+    assert_eq!(branch_state_pressure(&state), Some(1.0));
     let state = python(
         "def f(n):
     while n:
@@ -112,7 +104,7 @@ fn loop_back_edge_keeps_a_value_live_until_the_next_iteration() {
         use(a)
     return 0",
     );
-    assert_eq!(state.dead_stores, 1);
+    assert_eq!(dead_stores(&state), 1);
     assert_eq!(state.statements, 4);
 }
 
@@ -134,10 +126,10 @@ fn nested_functions_have_distinct_owners_and_unsupported_state_is_explicit() {
         )
         .unwrap();
     assert_eq!(file.functions[0].sloc, 3);
-    assert_eq!(file.functions[0].cc, 1);
-    assert!(file.functions[0].state.is_none());
+    assert_eq!(cc(&file.functions[0]), 1);
+    assert!(file.functions[0].cfg.is_none());
     assert_eq!(file.functions[1].name, "A.run.inner");
-    assert_eq!(file.functions[1].cc, 2);
+    assert_eq!(cc(&file.functions[1]), 2);
     let cpp = analyzer
         .analyze(
             "a.cpp",
@@ -145,7 +137,7 @@ fn nested_functions_have_distinct_owners_and_unsupported_state_is_explicit() {
             "int f(){ int x=1; auto g=[&]{return x;}; return g(); }",
         )
         .unwrap();
-    assert!(cpp.functions[0].state.is_none());
+    assert!(cpp.functions[0].cfg.is_none());
     let summary = summarize(&[cpp]);
     assert_eq!(summary.state_functions, 0);
     assert_eq!(summary.live_variable_pressure, None);
@@ -168,7 +160,7 @@ fn comments_docstrings_and_unicode_are_counted_by_token() {
     let f = &file.functions[0];
     assert_eq!(f.signature_chars, 7);
     assert_eq!(f.body_chars, 10);
-    assert_eq!(f.code_chars, 17);
+    assert_eq!(code_chars(f), 17);
 }
 
 #[test]
@@ -179,7 +171,7 @@ fn grammar_fixtures_cover_loops_exceptions_and_namespaces() {
         .unwrap();
     let f = &py.functions[0];
     assert_eq!(
-        (f.cc, f.loops, f.loop_depth, f.exceptions_sloc),
+        (cc(f), f.loops, f.loop_depth, f.exceptions_sloc),
         (8, 4, 2, 3)
     );
     let cpp = a
@@ -187,7 +179,7 @@ fn grammar_fixtures_cover_loops_exceptions_and_namespaces() {
         .unwrap();
     let f = &cpp.functions[0];
     assert_eq!(
-        (f.cc, f.loops, f.loop_depth, f.exceptions_sloc),
+        (cc(f), f.loops, f.loop_depth, f.exceptions_sloc),
         (4, 2, 2, 2)
     );
     let cpp = a
@@ -238,8 +230,8 @@ fn empty_range_preserves_the_previous_binding() {
     let state = python(
         "def f(xs):\n    x=42\n    for x in xs:\n        use(x)\n    return x",
     );
-    assert_eq!(state.dead_stores, 0);
-    assert_eq!(state.branch_state_pressure, Some(1.0));
+    assert_eq!(dead_stores(&state), 0);
+    assert_eq!(branch_state_pressure(&state), Some(1.0));
 }
 
 #[test]
@@ -247,9 +239,9 @@ fn cpp_declarators_are_evaluated_in_order() {
     let file = Analyzer::default()
         .analyze("f.cpp", Cpp, "int f(){int x=1, y=x; return y;}")
         .unwrap();
-    let state = file.functions[0].state.as_ref().unwrap();
-    assert_eq!(state.dead_stores, 0);
-    assert_eq!(state.live_variable_pressure, Some(2.0 / 3.0));
+    let state = liveness(&file.functions[0]).unwrap();
+    assert_eq!(dead_stores(&state), 0);
+    assert_eq!(live_variable_pressure(&state), Some(2.0 / 3.0));
 }
 
 #[test]
@@ -261,8 +253,8 @@ fn field_and_keyword_labels_do_not_read_locals() {
     x = 3
     return obj.value(key=x)",
     );
-    assert_eq!(state.dead_stores, 2);
-    assert_eq!(state.live_variable_pressure, Some(0.25));
+    assert_eq!(dead_stores(&state), 2);
+    assert_eq!(live_variable_pressure(&state), Some(0.25));
 }
 
 #[test]
@@ -291,8 +283,8 @@ fn live_sets_span_multiple_machine_words() {
     }
     source.push(')');
     let state = python(&source);
-    assert_eq!(state.branch_state_pressure, Some(129.0));
-    assert_eq!(state.dead_stores, 1);
+    assert_eq!(branch_state_pressure(&state), Some(129.0));
+    assert_eq!(dead_stores(&state), 1);
 }
 
 #[test]
