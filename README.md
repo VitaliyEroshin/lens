@@ -1,112 +1,127 @@
 # Lens
 
-Lens measures Python and C++ source files and directories. Run from the
-repository root. Each invocation writes one YAML report.
-
-| Command | Scope |
-| --- | --- |
-| `uv run lens PATH` | Snapshot totals and individual named functions with file and source range |
-| `uv run lens --normalized-style PATH` | Pooled function metrics and sample sizes |
-| `uv run lens --snapshot-style PATH` | Whole-file style, including top-level code, comments and docstrings |
-
-## Function size and local state
-
-These measurements are available in all three modes. The default report also
-includes individual function values. An empty denominator produces YAML null.
-
-- `body_chars` is `code_chars - signature_chars`. It includes Python's header
-  colon, C++ braces and constructor initializers. `mean_function_body_chars`
-  gives each named function equal weight.
-- `live_variable_pressure` counts locals after each function code line from
-  declaration through the line preceding the last lexical read. The snapshot
-  mean weights each function code line equally.
-- `branch_state_pressure` counts locals declared before an if or loop header
-  and read after its line. Each if or loop node has equal weight. Functions
-  without these sites contribute no observations.
-
-Both pressure metrics use the same local bindings as `mean_use_distance`.
-They approximate lifetimes in source order. They do not model execution paths,
-overwrites or loop back edges. A local read only on its declaration line adds
-zero pressure. A branch with no spanning locals contributes zero.
-
-## Other measurements
-
-- `loc` counts physical lines. `sloc` counts lines with code outside comments
-  and docstrings. Python function SLOC excludes nested function definitions.
-  The reported source range still spans the entire function.
-- `cc` estimates cyclomatic complexity from syntax. It starts at 1 per named
-  function and adds one per recognized decision, such as a conditional, loop
-  condition, exception handler, short-circuit operator, comprehension clause,
-  or non-wildcard match case. Nested named functions get their own branch
-  counts. Lambda bodies are excluded.
-- `erosion` is the share of `cc * sqrt(sloc)` belonging to functions with
-  `cc > 10`. It is null when there are no functions.
-- `loops` and `loop_depth` count loops and their maximum lexical nesting in
-  each function. Each Python comprehension's `for` clause counts as a loop.
-- `expression_wrap_score` counts distinct source lines with expression
-  tokens after the expression's opening line. A closing delimiter can count.
-  Blank lines, comments, multiline literal contents, and lines added only to
-  wrap a signature do not count.
-- `indent_density` is the mean structural depth per function SLOC. Each
-  enclosing statement suite adds one level, including an unbraced C++ control
-  body. An expression continuation adds no level.
-- `mean_use_distance` measures the distance in SLOC from a local declaration
-  (the first binding in Python) to each direct read. The mean gives each local
-  with reads equal weight. Parameters, fields, globals, and locals inside
-  nested callables are excluded from the enclosing function's score. The
-  analysis is lexical and does not resolve aliases or track reaching writes.
-  C++ declarations that the grammar treats as function prototypes do not
-  contribute, even when type information would identify a local variable.
-- `median_use_distance` and `p90_use_distance` summarize the same per-binding
-  averages. `use_distance_bindings` counts their observations. The percentiles
-  use linear interpolation across the observed range.
-- `structural_clone_sloc` counts lines in repeated, non-overlapping statement
-  trees within a file. `structural_clone_fraction` divides by file or snapshot
-  SLOC. Each occurrence spans at least three code lines and has a fingerprint
-  of at least 24 tokens and block markers. The fingerprint normalizes consistent
-  identifier renaming and preserves operators, literals, and direct call names.
-  The metric detects syntactic clones within the supported statements and
-  blocks.
-- `exceptions_sloc` counts distinct code lines in `try`, `except`, `except*`,
-  `catch`, and `finally` headers and in `raise` or `throw` constructs. The
-  normal body and handler body contribute only where they contain one of
-  those constructs. `exceptions_verbosity` divides by SLOC and is null when
-  there are no code lines.
-- `code_chars` counts source characters in a named function, including its
-  signature. Whitespace, comments, Python docstrings, and nested function
-  definitions are excluded. Characters in literals count under the same
-  whitespace rule. `mean_function_code_chars` averages these counts over the
-  snapshot's functions and is null when there are none.
-- `signature_chars` counts characters in the declaration header of a named
-  function under the same whitespace and comment rules. It includes return
-  types, names, parameters, defaults and qualifiers when present. Prefixes
-  outside the definition node, such as Python decorators and C++ template
-  declarations, are excluded, as are the constructor initializer list and
-  Python's terminal colon. `mean_signature_chars` averages across functions.
-
-## Implementation
-
-`src/lens/metrics/` owns individual measurements. `src/lens/report.py` assembles
-the detailed report and `src/lens/snapshot.py` assembles whole-file style.
-`src/lens/metrics/normalized.py` pools function measurements. The CLI
-and corpus experiments share these implementations. Style measurements
-reuse the syntax tree produced during parsing.
-
-`src/lens/read_src.py` reads files and selects a `Parser` by extension.
-Each parser takes a relative path and source bytes and returns the IR in
-`repr.py`. Use `function.body.walk()` to inspect branches, loops, exception
-handlers, local bindings or declarations, and calls. Each node has a one-based
-line and UTF-8 byte column. Block nodes use `role` for context such as
-`body`, `condition`, or `else`. `function.parameters` holds the named parameters.
-Call nodes retain the callee expression as written in the source. The IR
-models source structure, with no control-flow edges or name resolution.
-The library's `metrics/` modules work on the IR. The CLI registers parsers
-and assembles the YAML report.
-
-## Tests
-
-Run the Lens suite from the repository root:
+Lens is a Rust library and CLI for measuring Python and C++ source snapshots.
+The binary reads UTF-8 files or directories and emits JSON. It runs locally
+without Python. From the repository root, use a recent stable Rust toolchain.
 
 ```sh
-uv run --locked pytest tests
+cargo build --release --locked
+./target/release/lens tests/fixtures/mixed
+./target/release/lens --summary tests/fixtures
+cargo fmt --all -- --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
+
+Rust source lines are limited to 80 characters. The test suite also checks
+comments and literals that rustfmt leaves unchanged.
+
+Use `--python-only` to restrict a snapshot to Python files.
+The CLI analyzes files in parallel and emits them in sorted path order.
+Use `RAYON_NUM_THREADS=1 ./target/release/lens --summary PATH` for a
+single-worker run or set a limit when running multiple Lens processes.
+An individual file is analyzed serially.
+
+Directory traversal skips symlinks, Git metadata,
+virtual environments named `.venv`, Python caches and Cargo target directories.
+It accepts `.py`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hh`, `.hpp` and `.hxx`.
+An unreadable file or syntax error stops the snapshot with a diagnostic.
+Tree-sitter checks grammar, with an additional check for empty Python suites.
+It does not compile programs or preprocess C++.
+
+## Repeated snapshots
+
+Pass the same cache directory to reuse complete file measurements across runs.
+The directory can be shared by parallel workers. Cache entries are keyed by
+source bytes, language, analyzer sources and Cargo.lock. Lens reads the file
+on each run, so edits with unchanged size and timestamps are detected.
+A rename reuses the measurements with the current path. Corrupt entries
+are rebuilt. The cache grows with distinct versions and can be removed between
+runs. Without `--cache-dir`, the CLI writes no cache.
+
+```sh
+./target/release/lens --summary --cache-dir target/lens-cache tests/fixtures
+```
+
+For successive revisions of one file, give `--checkpoints` the paths in
+chronological order. It writes one full JSON report per line, preserving
+the input paths. An error stops the sequence after earlier reports have
+been flushed. This mode is independent of the disk cache.
+
+```sh
+./target/release/lens --checkpoints c01/workspace/solution.py c02/workspace/solution.py
+```
+
+The Rust API exposes `cache::Cache` and `RevisionAnalyzer`. The latter keeps
+one previous source and tree, describes the changed span between the common
+prefix and suffix to Tree-sitter, then recomputes measurements on the resulting
+tree. Switching languages starts a fresh parse.
+
+## Library
+
+```rust
+use lens::{Analyzer, Language, summarize};
+
+let mut analyzer = Analyzer::default();
+let file = analyzer.analyze("f.py", Language::Python, "def f(x): return x + 1")?;
+let summary = summarize(&[file]);
+assert_eq!(summary.functions, 1);
+Ok::<(), String>(())
+```
+
+Reuse one analyzer across files. The full report includes the summary, each
+relative path, and named functions with one-based source ranges. The
+`--summary` flag emits just the same pooled summary. Undefined ratios are null.
+
+## Structural measurements
+
+- `loc` counts physical lines. `sloc` counts lines with tokens outside
+  comments and Python docstrings. Nested named functions own their own tokens.
+- `code_chars` counts non-whitespace Unicode characters in those tokens.
+  `signature_chars` stops before the Python colon, C++ initializer list or
+  body. `body_chars` is the remainder. Snapshot means give each function
+  equal weight. Signature share pools characters before division.
+- `cc` starts at one and counts syntax decisions, including short-circuit
+  operators, conditional expressions, handlers and comprehension clauses.
+  Unconditional C++ for loops add a loop but no decision. Lambda internals
+  contribute to enclosing text size and are excluded from decision counts.
+- `loops`, `loop_depth`, `calls` and `exits` count syntactic constructs.
+  Exits include returns, raises, throws, breaks and continues. Decision,
+  call and exit densities use summed function SLOC.
+- `complex_function_share` counts functions with CC above 10 divided by the
+  number of functions. `erosion` weights that fraction by CC × √SLOC.
+- `exceptions_sloc` counts lines in exception headers, raises and throws.
+  `exceptions_verbosity` divides by file SLOC across the snapshot.
+
+## Local state
+
+The control-flow graph models statements, branch conditions, loop edges,
+breaks, continues and early exits. Range iteration has separate setup and
+target binding nodes. Each C++ declarator has a separate node. For each
+reachable node, backward iteration solves the following equations to a fixed point.
+
+```text
+live_out[s] = union(live_in[t] for t in successors[s])
+live_in[s]  = uses[s] ∪ (live_out[s] − definitions[s])
+```
+
+- `live_variable_pressure` averages the size of live_out across reachable nodes.
+- `branch_state_pressure` averages the size of live_in ∩ live_out across
+  reachable if and loop tests. Line wrapping has no weight.
+- `dead_stores` counts local definitions whose value is absent from live_out.
+  An unused value can still have side effects during initialization.
+
+The analysis tracks direct local names, excluding parameters. It approximates
+expressions at statement granularity and omits alias analysis, indirect reads,
+destructors, exception edges and interprocedural effects. Unsupported constructs
+such as try, switch, match, nested functions, lambdas, comprehensions, and
+repeated C++ local names can produce `state: null`. A depth limit protects
+the recursive CFG builder. Check `state_functions` against `functions` before
+comparing snapshots. Only measured functions contribute to state totals.
+
+## Historical reports
+
+The Python prototype and its documentation are available at Git commit
+`ff3a526`. The native report currently omits clone detection, script
+reachability, indentation, expression wrapping, lexical def-use percentiles
+and the prototype's extra style profiles.

@@ -1,0 +1,14 @@
+[package]
+name = "lens"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+tree-sitter = "0.26"
+tree-sitter-python = "0.25"
+tree-sitter-cpp = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+rayon = "1"
+blake3 = "1"
+tempfile = "3"
