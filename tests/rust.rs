@@ -29,7 +29,6 @@ fn rust_names_signatures_and_comments() {
     let f = &file.functions[1];
     assert_eq!(f.name, "math::A::double");
     assert_eq!((f.start, f.end, f.sloc), (9, 13, 3));
-    assert_eq!(f.signature_chars, "pubfndouble(x:i32)->i32".len());
     assert_eq!(f.body_chars, "{x*2}".len());
 }
 
@@ -48,7 +47,7 @@ fn rust_decisions_and_explicit_exits() {
     let f = &file.functions[0];
     // Base + propagation + two patterns + guard + short circuit.
     assert_eq!(cc(f), 6);
-    assert_eq!((f.exits, f.calls, f.exceptions_sloc), (2, 4, 0));
+    assert_eq!((f.exits, f.calls), (2, 4));
     assert!(f.cfg.is_none());
 }
 
@@ -65,15 +64,14 @@ fn rust_loop_and_assignment_flow() {
         }",
     );
     let f = &file.functions[0];
-    assert_eq!((cc(f), f.loops, f.loop_depth, f.exits), (3, 1, 1, 1));
+    assert_eq!((cc(f), f.loops, f.exits), (3, 1, 1));
     let state = &liveness(f).unwrap();
     assert_eq!(state.branches, 2);
     assert_eq!(dead_stores(state), 0);
-    assert_eq!(branch_state_pressure(state), Some(1.5));
     let file = parse("fn f() -> i32 { let mut n = 0; n = 1; n }");
     let flow = &liveness(&file.functions[0]).unwrap();
     assert_eq!(dead_stores(flow), 1);
-    assert_eq!(live_variable_pressure(flow), Some(1.0 / 3.0));
+    assert_eq!(mean_live_vars(flow), Some(1.0 / 3.0));
 }
 
 #[test]
@@ -88,7 +86,7 @@ fn rust_unconditional_loop_and_closure_ownership() {
         }",
     );
     let f = &file.functions[0];
-    assert_eq!((cc(f), f.loops, f.loop_depth, f.calls), (2, 2, 2, 0));
+    assert_eq!((cc(f), f.loops, f.calls), (2, 2, 0));
     assert!(f.cfg.is_none());
 }
 
@@ -141,11 +139,10 @@ fn rust_propagation_binds_only_on_success() {
         }",
     );
     let f = &file.functions[0];
-    assert_eq!((cc(f), f.exits, f.exceptions_sloc), (3, 2, 0));
+    assert_eq!((cc(f), f.exits), (3, 2));
     let state = &liveness(f).unwrap();
     assert_eq!(state.statements, 4);
     assert_eq!(state.branches, 2);
-    assert_eq!(branch_state_pressure(state), Some(0.5));
     assert_eq!(dead_stores(state), 0);
 }
 

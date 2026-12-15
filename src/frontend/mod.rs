@@ -1,4 +1,6 @@
 mod cfg;
+mod lines;
+use lines::Lines;
 
 use crate::{
     Language,
@@ -193,41 +195,35 @@ struct Context {
     scope_depth: usize,
     owner: Option<usize>,
     signature_end: usize,
-    loop_depth: usize,
-    in_exception: bool,
+    depth: usize,
     in_lambda: bool,
-}
-
-#[derive(Default)]
-struct Lines {
-    code: usize,
-    exceptions: usize,
-    last_code: Option<usize>,
-    last_exception: Option<usize>,
-}
-
-impl Lines {
-    fn record(&mut self, row: usize, exception: bool) {
-        if self.last_code != Some(row) {
-            self.last_code = Some(row);
-            self.code += 1;
-        }
-        if exception && self.last_exception != Some(row) {
-            self.last_exception = Some(row);
-            self.exceptions += 1;
-        }
-    }
+    in_exception: bool,
+    expression_start: Option<usize>,
+    literal_start: Option<usize>,
 }
 
 struct PendingFunction {
+    code_rows: Vec<usize>,
     function: Function,
     lines: Lines,
 }
 
 impl PendingFunction {
     fn finish(mut self) -> Function {
+        // CFG construction precedes token filtering. Convert source rows
+        // to function-relative code lines once the token walk is complete.
+        if let Some(cfg) = &mut self.function.cfg {
+            for node in &mut cfg.nodes {
+                for line in &mut node.use_lines {
+                    *line = self.code_rows.partition_point(|row| row < line);
+                }
+            }
+        }
         self.function.sloc = self.lines.code;
         self.function.exceptions_sloc = self.lines.exceptions;
+        self.function.expression_wrap_sloc = self.lines.wraps;
+        self.function.references.sort_unstable();
+        self.function.references.dedup();
         self.function
     }
 }
@@ -264,6 +260,7 @@ impl<'s> Extractor<'s> {
             loc: self.source.lines().count(),
             sloc: self.lines.code,
             exceptions_sloc: self.lines.exceptions,
+            expression_wrap_sloc: self.lines.wraps,
             functions: self
                 .functions
                 .into_iter()
@@ -283,6 +280,7 @@ impl<'s> Extractor<'s> {
                 continue;
             }
             self.enter_scope(node, kind, &mut ctx);
+            ctx.enter_lines(node, kind, self.language);
             self.record_structure(node, kind, &mut ctx);
             if node.child_count() == 0 {
                 self.record_token(node, ctx);
@@ -345,14 +343,21 @@ impl<'s> Extractor<'s> {
 
     fn start_function(&mut self, node: Node, body: Node, name: &'s str) {
         self.scopes.push(name);
+        let (cfg, cfg_error) =
+            match cfg::build(node, body, self.source, self.language) {
+                Ok(graph) => (Some(graph), None),
+                Err(reason) => (None, Some(reason.to_owned())),
+            };
         let function = Function {
             name: self.qualified_name(name),
             start: node.start_position().row + 1,
             end: node.end_position().row + 1,
-            cfg: cfg::build(node, body, self.source, self.language),
+            cfg,
+            cfg_error,
             ..Function::default()
         };
         self.functions.push(PendingFunction {
+            code_rows: Vec::new(),
             function,
             lines: Lines::default(),
         });
@@ -367,17 +372,18 @@ impl<'s> Extractor<'s> {
             usize::from(decision(node, kind, self.source, self.language));
         f.calls += usize::from(matches!(kind, "call" | "call_expression"));
         f.exits += usize::from(is_exit(kind));
-        record_loops(f, ctx, node, kind);
+        f.loops += usize::from(is_loop(kind));
     }
 
     fn record_token(&mut self, node: Node, ctx: Context) {
         let chars = self.record_lines(node, ctx);
-        if let Some(i) = ctx.owner {
+        if let Some(i) = ctx.owner
+            && node.start_byte() >= ctx.signature_end
+        {
             let f = &mut self.functions[i].function;
-            if node.start_byte() < ctx.signature_end {
-                f.signature_chars += chars;
-            } else {
-                f.body_chars += chars;
+            f.body_chars += chars;
+            if matches!(node.kind(), "identifier" | "field_identifier") {
+                f.references.push(text(node, self.source).to_owned());
             }
         }
     }
@@ -391,9 +397,15 @@ impl<'s> Extractor<'s> {
             }
             chars += count;
             let row = node.start_position().row + offset;
-            self.lines.record(row, ctx.in_exception);
+            self.lines.record(row, ctx, offset == 0);
             if let Some(i) = ctx.owner {
-                self.functions[i].lines.record(row, ctx.in_exception);
+                let f = &mut self.functions[i];
+                if f.lines.record(row, ctx, offset == 0) {
+                    f.function.nesting_sum += ctx.depth;
+                    if f.function.cfg.is_some() {
+                        f.code_rows.push(row);
+                    }
+                }
             }
         }
         chars
@@ -430,26 +442,6 @@ fn is_exit(kind: &str) -> bool {
     )
 }
 
-fn record_loops(f: &mut Function, ctx: &mut Context, node: Node, kind: &str) {
-    if is_loop(kind) {
-        ctx.loop_depth += 1;
-        f.loops += 1;
-        f.loop_depth = f.loop_depth.max(ctx.loop_depth);
-    } else if matches!(
-        kind,
-        "list_comprehension"
-            | "set_comprehension"
-            | "dictionary_comprehension"
-            | "generator_expression"
-    ) {
-        let depth = named(node)
-            .iter()
-            .filter(|n| n.kind() == "for_in_clause")
-            .count();
-        f.loop_depth = f.loop_depth.max(ctx.loop_depth + depth);
-    }
-}
-
 fn push_children<'t>(
     node: Node<'t>,
     kind: &str,
@@ -457,45 +449,61 @@ fn push_children<'t>(
     cursor: &mut tree_sitter::TreeCursor<'t>,
     pending: &mut Vec<(Node<'t>, Context)>,
 ) {
-    let header = is_exception_header(kind);
+    let nested = nested_block(node, kind);
+    let header = lines::exception_header(kind);
     let start = pending.len();
-    for child in node.children(cursor) {
+    cursor.reset(node);
+    cursor.goto_first_child();
+    loop {
+        let child = cursor.node();
         let mut next = ctx;
-        next.in_exception |= header && !is_exception_body(child.kind());
+        next.in_exception |= header && !lines::exception_body(child.kind());
+        if ctx.owner.is_some()
+            && child.is_named()
+            && (nested || single_body(kind, child, cursor.field_name()))
+        {
+            next.depth += 1;
+        }
         pending.push((child, next));
+        if !cursor.goto_next_sibling() {
+            break;
+        }
     }
     pending[start..].reverse();
 }
 
-fn is_exception_body(kind: &str) -> bool {
-    matches!(
-        kind,
-        "block"
-            | "compound_statement"
-            | "except_clause"
-            | "catch_clause"
-            | "finally_clause"
-            | "else_clause"
-    )
+// A block's contents are deeper than its braces. The function itself
+// establishes the baseline. A Rust match groups arms like a C++ switch.
+fn nested_block(node: Node, kind: &str) -> bool {
+    match kind {
+        "match_block" => true,
+        "block" | "compound_statement" => node.parent().is_some_and(|p| {
+            !matches!(p.kind(), "function_definition" | "function_item")
+        }),
+        _ => false,
+    }
 }
 
-fn is_exception_header(kind: &str) -> bool {
-    matches!(
-        kind,
-        "try_statement"
-            | "except_clause"
-            | "except_group_clause"
-            | "catch_clause"
-            | "finally_clause"
-    )
+// Single-statement bodies without braces, including C++ else clauses.
+fn single_body(parent: &str, child: Node, field: Option<&str>) -> bool {
+    if matches!(child.kind(), "block" | "compound_statement" | "else_clause") {
+        return false;
+    }
+    match parent {
+        "if_statement" => field == Some("consequence"),
+        "else_clause" => {
+            !matches!(child.kind(), "if_statement" | "if_expression")
+        }
+        "for_statement" | "for_range_loop" | "while_statement"
+        | "do_statement" => field == Some("body"),
+        "case_statement" => field != Some("value"),
+        "match_arm" => field == Some("value"),
+        _ => false,
+    }
 }
 
 impl Context {
     fn enter_body(&mut self, node: Node, kind: &str) -> Option<usize> {
-        self.in_exception |= matches!(
-            kind,
-            "raise_statement" | "throw_statement" | "throw_expression"
-        );
         self.in_lambda |= matches!(
             kind,
             "lambda" | "lambda_expression" | "closure_expression"

@@ -1,6 +1,6 @@
 //! Assemble the public JSON schema from IR facts and metric values.
 use crate::{
-    ir::{File, Function},
+    ir::{File, Function, functions},
     metrics::*,
 };
 use rayon::prelude::*;
@@ -11,49 +11,61 @@ pub struct Summary {
     pub files: usize,
     pub loc: usize,
     pub sloc: usize,
-    pub functions: usize,
-    pub mean_function_code_chars: Option<f64>,
-    pub mean_function_body_chars: Option<f64>,
-    pub mean_signature_chars: Option<f64>,
-    pub signature_char_share: Option<f64>,
     pub exceptions_sloc: usize,
+    pub expression_wrap_sloc: usize,
     pub exceptions_verbosity: Option<f64>,
-    pub erosion: Option<f64>,
-    pub complex_function_share: Option<f64>,
-    pub decision_density: Option<f64>,
-    pub call_density: Option<f64>,
-    pub exit_density: Option<f64>,
+    pub expression_wrap_rate: Option<f64>,
+    pub functions: usize,
+    pub mean_body_chars: Option<f64>,
+    pub mean_nesting_depth: Option<f64>,
+    pub excess_cc_per_sloc: Option<f64>,
+    pub linear_function_ratio: Option<f64>,
+    pub decisions_per_sloc: Option<f64>,
     pub state_functions: usize,
-    pub live_variable_pressure: Option<f64>,
-    pub branch_state_pressure: Option<f64>,
+    pub mean_live_vars: Option<f64>,
+    pub mean_var_usage_span: Option<f64>,
+    pub defects: SummaryDefects,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SummaryDefects {
     pub dead_stores: Option<usize>,
+    pub unreachable_statements: Option<usize>,
+    pub unreachable_functions: Option<usize>,
 }
 
 pub fn summarize(files: &[File]) -> Summary {
-    summary_with_liveness(files, pooled_liveness(files))
+    let spans = functions(files).map(UsageSpans::measure).sum();
+    assemble(files, pooled_liveness(files), spans)
 }
 
-fn summary_with_liveness(files: &[File], flow: Option<Liveness>) -> Summary {
+fn assemble(
+    files: &[File],
+    flow: Option<Liveness>,
+    spans: UsageSpans,
+) -> Summary {
     Summary {
         files: files.len(),
         loc: loc(files),
         sloc: sloc(files),
-        functions: function_count(files),
-        mean_function_code_chars: mean_function_code_chars(files),
-        mean_function_body_chars: mean_function_body_chars(files),
-        mean_signature_chars: mean_signature_chars(files),
-        signature_char_share: signature_char_share(files),
         exceptions_sloc: exceptions_sloc(files),
+        expression_wrap_sloc: expression_wrap_sloc(files),
         exceptions_verbosity: exceptions_verbosity(files),
-        erosion: erosion(files),
-        complex_function_share: complex_function_share(files),
-        decision_density: decision_density(files),
-        call_density: call_density(files),
-        exit_density: exit_density(files),
+        expression_wrap_rate: expression_wrap_rate(files),
+        functions: function_count(files),
+        mean_body_chars: mean_body_chars(files),
+        mean_nesting_depth: pooled_nesting_depth(files),
+        excess_cc_per_sloc: excess_cc_per_sloc(files),
+        linear_function_ratio: linear_function_ratio(files),
+        decisions_per_sloc: decisions_per_sloc(files),
         state_functions: state_functions(files),
-        live_variable_pressure: flow.as_ref().and_then(live_variable_pressure),
-        branch_state_pressure: flow.as_ref().and_then(branch_state_pressure),
-        dead_stores: flow.as_ref().map(dead_stores),
+        mean_live_vars: flow.as_ref().and_then(mean_live_vars),
+        mean_var_usage_span: spans.mean(),
+        defects: SummaryDefects {
+            dead_stores: flow.as_ref().map(dead_stores),
+            unreachable_statements: flow.map(|f| f.unreachable_statements),
+            unreachable_functions: None,
+        },
     }
 }
 
@@ -75,8 +87,13 @@ impl<'a> Report<'a> {
             .flat_map(|file| &file.functions)
             .filter_map(|f| f.state)
             .reduce(Liveness::merge);
+        let spans = reports
+            .iter()
+            .flat_map(|file| &file.functions)
+            .map(|f| f.spans)
+            .sum();
         Self {
-            summary: summary_with_liveness(files, live),
+            summary: assemble(files, live, spans),
             files: reports,
         }
     }
@@ -88,6 +105,7 @@ pub struct FileReport<'a> {
     pub loc: usize,
     pub sloc: usize,
     pub exceptions_sloc: usize,
+    pub expression_wrap_sloc: usize,
     pub functions: Vec<FunctionReport<'a>>,
 }
 
@@ -98,6 +116,7 @@ impl<'a> From<&'a File> for FileReport<'a> {
             loc: file.loc,
             sloc: file.sloc,
             exceptions_sloc: file.exceptions_sloc,
+            expression_wrap_sloc: file.expression_wrap_sloc,
             functions: file
                 .functions
                 .iter()
@@ -109,21 +128,25 @@ impl<'a> From<&'a File> for FileReport<'a> {
 
 impl<'a> From<&'a Function> for FunctionReport<'a> {
     fn from(f: &'a Function) -> Self {
+        let state = liveness(f);
+        let spans = UsageSpans::measure(f);
         Self {
             name: &f.name,
             start: f.start,
             end: f.end,
             sloc: f.sloc,
-            code_chars: code_chars(f),
-            signature_chars: f.signature_chars,
+            exceptions_sloc: f.exceptions_sloc,
+            expression_wrap_sloc: f.expression_wrap_sloc,
             body_chars: f.body_chars,
             cc: cc(f),
-            loops: f.loops,
-            loop_depth: f.loop_depth,
-            calls: f.calls,
-            exits: f.exits,
-            exceptions_sloc: f.exceptions_sloc,
-            state: liveness(f),
+            cfg_error: f.cfg_error.as_deref(),
+            cfg_notes: f.cfg.as_ref().map_or(&[], |g| g.notes.as_slice()),
+            mean_nesting_depth: mean_nesting_depth(f),
+            mean_live_vars: state.as_ref().and_then(mean_live_vars),
+            mean_var_usage_span: spans.mean(),
+            defects: state.as_ref().map(Defects::from),
+            spans,
+            state,
         }
     }
 }
@@ -134,43 +157,20 @@ pub struct FunctionReport<'a> {
     pub start: usize,
     pub end: usize,
     pub sloc: usize,
-    pub code_chars: usize,
-    pub signature_chars: usize,
+    pub exceptions_sloc: usize,
+    pub expression_wrap_sloc: usize,
     pub body_chars: usize,
     pub cc: usize,
-    pub loops: usize,
-    pub loop_depth: usize,
-    pub calls: usize,
-    pub exits: usize,
-    pub exceptions_sloc: usize,
-    #[serde(serialize_with = "serialize_state")]
-    pub state: Option<Liveness>,
-}
-
-fn serialize_state<S: serde::Serializer>(
-    live: &Option<Liveness>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    live.as_ref().map(State::from).serialize(serializer)
-}
-
-#[derive(Serialize)]
-struct State {
-    statements: usize,
-    branches: usize,
-    live_variable_pressure: Option<f64>,
-    branch_state_pressure: Option<f64>,
-    dead_stores: usize,
-}
-
-impl From<&Liveness> for State {
-    fn from(flow: &Liveness) -> Self {
-        Self {
-            statements: flow.statements,
-            branches: flow.branches,
-            live_variable_pressure: live_variable_pressure(flow),
-            branch_state_pressure: branch_state_pressure(flow),
-            dead_stores: dead_stores(flow),
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfg_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub cfg_notes: &'a [String],
+    pub mean_nesting_depth: Option<f64>,
+    pub mean_live_vars: Option<f64>,
+    pub mean_var_usage_span: Option<f64>,
+    pub defects: Option<Defects>,
+    #[serde(skip)]
+    state: Option<Liveness>,
+    #[serde(skip)]
+    spans: UsageSpans,
 }

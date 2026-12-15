@@ -103,10 +103,18 @@ fn snapshot(path: &Path, options: Options) -> Result<(), String> {
         .map_err(|e| format!("cache: {e}"))?;
     let files = analyze_files(base, &paths, cache.as_ref())?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let missing = lens::metrics::defects::unreachable_functions(
+        &files,
+        &options.entries,
+    )?;
     if options.summary {
-        serde_json::to_writer_pretty(&mut stdout, &lens::summarize(&files))
+        let mut summary = lens::summarize(&files);
+        summary.defects.unreachable_functions = missing;
+        serde_json::to_writer_pretty(&mut stdout, &summary)
     } else {
-        serde_json::to_writer_pretty(&mut stdout, &Report::new(&files))
+        let mut report = Report::new(&files);
+        report.summary.defects.unreachable_functions = missing;
+        serde_json::to_writer_pretty(&mut stdout, &report)
     }
     .map_err(|e| e.to_string())?;
     writeln!(stdout)
@@ -132,13 +140,15 @@ fn checkpoints(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 const USAGE: &str = concat!(
-    "Usage: lens [--summary] [--python-only] [--cache-dir DIR] PATH\n",
+    "Usage: lens [--summary] [--python-only] [--cache-dir DIR] ",
+    "[--entry NAME]... PATH\n",
     "       lens --checkpoints FILE...\n",
     "Measure a Python, C++ or Rust file or directory and print JSON.",
 );
 
 #[derive(Default)]
 struct Options {
+    entries: Vec<String>,
     python_only: bool,
     summary: bool,
     cache_dir: Option<PathBuf>,
@@ -161,6 +171,11 @@ fn parse_args() -> Result<Command, ()> {
             Some("--checkpoints") => sequence = true,
             Some("--python-only") => options.python_only = true,
             Some("--summary") => options.summary = true,
+            Some("--entry") => {
+                let name =
+                    args.next().ok_or(())?.into_string().map_err(|_| ())?;
+                options.entries.push(name);
+            }
             Some("--cache-dir") => {
                 options.cache_dir = Some(args.next().ok_or(())?.into())
             }
@@ -179,6 +194,7 @@ impl Options {
     ) -> Result<Command, ()> {
         if sequence {
             if self.python_only
+                || !self.entries.is_empty()
                 || self.summary
                 || self.cache_dir.is_some()
                 || paths.is_empty()

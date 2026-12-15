@@ -3,17 +3,16 @@ use crate::ir::{
     CfgNode, ControlFlowGraph, File, Function, NodeKind, VarId, functions,
 };
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Counts over reachable statements, excluding parameters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Liveness {
     pub statements: usize,
+    pub unreachable_statements: usize,
     pub branches: usize,
     /// Sum of |live_out| over statements.
     pub live_out: usize,
-    /// Sum of |live_in ∩ live_out| over branch tests.
-    pub live_across_branches: usize,
     pub definitions: usize,
     /// Definitions whose value is live on at least one outgoing edge.
     pub live_definitions: usize,
@@ -23,14 +22,21 @@ pub fn liveness(function: &Function) -> Option<Liveness> {
     let cfg = function.cfg.as_ref()?;
     let graph = Reachable::from_cfg(cfg);
     let mut live = graph.count_nodes(&cfg.nodes);
+    let cleanup = cfg.notes.iter().any(|n| n == "finally_paths");
+    if cleanup {
+        live.unreachable_statements = graph.unreachable_spans(&cfg.nodes);
+    }
     // One bit per local. Batching keeps scratch space linear in node count.
     let mut facts = vec![LiveSet::default(); cfg.nodes.len()];
     for start in (0..cfg.locals.len()).step_by(u64::BITS as usize) {
         graph.initialize(&cfg.nodes, start, &mut facts);
         graph.propagate(&cfg.nodes, &mut facts);
-        for &i in &graph.order {
-            facts[i]
-                .accumulate(&mut live, cfg.nodes[i].kind == NodeKind::Branch);
+        if cleanup {
+            graph.count_cleanup(&cfg.nodes, &facts, &mut live);
+        } else {
+            for &i in &graph.order {
+                facts[i].accumulate(&mut live);
+            }
         }
     }
     Some(live)
@@ -51,9 +57,9 @@ pub fn pooled_liveness(files: &[File]) -> Option<Liveness> {
 impl Liveness {
     pub(crate) fn merge(mut self, other: Self) -> Self {
         self.statements += other.statements;
+        self.unreachable_statements += other.unreachable_statements;
         self.branches += other.branches;
         self.live_out += other.live_out;
-        self.live_across_branches += other.live_across_branches;
         self.definitions += other.definitions;
         self.live_definitions += other.live_definitions;
         self
@@ -69,18 +75,14 @@ struct Reachable {
 impl Reachable {
     fn from_cfg(cfg: &ControlFlowGraph) -> Self {
         let mut graph = Reachable::new(cfg.nodes.len());
-        let mut stack: Vec<_> = cfg.entry.into_iter().collect();
-        while let Some(i) = stack.pop() {
-            if graph.visited[i] {
-                continue;
-            }
+        cfg.visit_reachable(|i, node| {
             graph.visited[i] = true;
             graph.order.push_front(i);
-            for j in cfg.nodes[i].successors.into_iter().flatten() {
+            for j in node.successors.into_iter().flatten().chain(node.exception)
+            {
                 graph.predecessors[j].push(i);
-                stack.push(j);
             }
-        }
+        });
         graph
     }
 
@@ -95,12 +97,53 @@ impl Reachable {
     fn count_nodes(&self, nodes: &[CfgNode]) -> Liveness {
         Liveness {
             statements: self.order.len(),
+            unreachable_statements: nodes
+                .iter()
+                .zip(&self.visited)
+                .filter(|(node, seen)| node.statement && !**seen)
+                .count(),
             branches: self
                 .order
                 .iter()
                 .filter(|&&i| nodes[i].kind == NodeKind::Branch)
                 .count(),
             ..Liveness::default()
+        }
+    }
+
+    // Separate finally paths share the same source statements.
+    fn unreachable_spans(&self, nodes: &[CfgNode]) -> usize {
+        let mut missing = HashSet::new();
+        for n in nodes.iter().filter(|n| n.statement) {
+            missing.insert(&n.span);
+        }
+        for &i in &self.order {
+            if nodes[i].statement {
+                missing.remove(&nodes[i].span);
+            }
+        }
+        missing.len()
+    }
+
+    // Pressure is per node. A store is dead only if all copies are dead.
+    fn count_cleanup(
+        &self,
+        nodes: &[CfgNode],
+        facts: &[LiveSet],
+        live: &mut Liveness,
+    ) {
+        let mut stores = HashMap::new();
+        for &i in &self.order {
+            let f = facts[i];
+            live.live_out += f.after.count_ones() as usize;
+            if f.defs != 0 {
+                let key = (&nodes[i].span, f.defs);
+                *stores.entry(key).or_insert(0) |= f.after;
+            }
+        }
+        for ((_, defs), after) in stores {
+            live.definitions += defs.count_ones() as usize;
+            live.live_definitions += (defs & after).count_ones() as usize;
         }
     }
 
@@ -129,7 +172,8 @@ impl Reachable {
                 .into_iter()
                 .flatten()
                 .fold(0, |set, j| set | facts[j].before);
-            if facts[i].update(out) {
+            let exceptional = nodes[i].exception.map_or(0, |j| facts[j].before);
+            if facts[i].update(out, exceptional) {
                 for &j in &self.predecessors[i] {
                     if !queued[j] {
                         queued[j] = true;
@@ -160,20 +204,16 @@ struct LiveSet {
 }
 
 impl LiveSet {
-    fn update(&mut self, out: u64) -> bool {
+    fn update(&mut self, out: u64, exceptional: u64) -> bool {
         self.after = out;
-        let input = self.uses | (out & !self.defs);
+        let input = self.uses | (out & !self.defs) | exceptional;
         let changed = self.before != input;
         self.before = input;
         changed
     }
 
-    fn accumulate(self, flow: &mut Liveness, branch: bool) {
+    fn accumulate(self, flow: &mut Liveness) {
         flow.live_out += self.after.count_ones() as usize;
-        if branch {
-            flow.live_across_branches +=
-                (self.before & self.after).count_ones() as usize;
-        }
         flow.definitions += self.defs.count_ones() as usize;
         flow.live_definitions += (self.defs & self.after).count_ones() as usize;
     }

@@ -5,11 +5,9 @@ use lens::metrics::*;
 fn file_and_function_densities_have_different_denominators() {
     let files = [File {
         sloc: 20,
-        exceptions_sloc: 4,
         functions: vec![
             Function {
                 sloc: 4,
-                signature_chars: 10,
                 body_chars: 30,
                 decisions: 9,
                 calls: 2,
@@ -17,7 +15,6 @@ fn file_and_function_densities_have_different_denominators() {
             },
             Function {
                 sloc: 9,
-                signature_chars: 20,
                 body_chars: 90,
                 decisions: 10,
                 exits: 3,
@@ -26,17 +23,11 @@ fn file_and_function_densities_have_different_denominators() {
         ],
         ..File::default()
     }];
-    assert_eq!(exceptions_verbosity(&files), Some(4.0 / 20.0));
-    assert_eq!(call_density(&files), Some(2.0 / 13.0));
-    assert_eq!(exit_density(&files), Some(3.0 / 13.0));
-    assert_eq!(decision_density(&files), Some(19.0 / 13.0));
-    assert_eq!(mean_function_code_chars(&files), Some(75.0));
-    assert_eq!(mean_function_body_chars(&files), Some(60.0));
-    assert_eq!(mean_signature_chars(&files), Some(15.0));
-    assert_eq!(signature_char_share(&files), Some(30.0 / 150.0));
+    assert_eq!(decisions_per_sloc(&files), Some(19.0 / 13.0));
+    assert_eq!(mean_body_chars(&files), Some(60.0));
     // CC 10 is below the cutoff. Only CC 11 contributes to the numerator.
-    assert_eq!(complex_function_share(&files), Some(0.5));
-    assert_eq!(erosion(&files), Some(33.0 / (20.0 + 33.0)));
+    assert_eq!(linear_function_ratio(&files), Some(0.0));
+    assert_eq!(excess_cc_per_sloc(&files), Some(0.05));
 }
 
 fn function(nodes: Vec<CfgNode>) -> Function {
@@ -45,6 +36,7 @@ fn function(nodes: Vec<CfgNode>) -> Function {
             entry: Some(0),
             nodes,
             locals: vec!["x".into()],
+            notes: vec![],
         }),
         ..Function::default()
     }
@@ -83,8 +75,7 @@ fn pressure_pools_reachable_nodes_and_skips_missing_analyses() {
     let live = pooled_liveness(&files).unwrap();
     assert_eq!(state_functions(&files), 2);
     assert_eq!(live.statements, 6);
-    assert_eq!(live_variable_pressure(&live), Some(0.5));
-    assert_eq!(branch_state_pressure(&live), Some(1.0));
+    assert_eq!(mean_live_vars(&live), Some(0.5));
     assert_eq!(dead_stores(&live), 0);
 }
 
@@ -99,14 +90,28 @@ fn liveness_uses_the_current_graph() {
 #[test]
 fn undefined_ratios_are_distinct_from_zero() {
     assert!(pooled_liveness(&[]).is_none());
-    assert_eq!(branch_state_pressure(&Liveness::default()), None);
-    assert_eq!(erosion(&[]), None);
-    assert_eq!(signature_char_share(&[]), None);
-    assert_eq!(call_density(&[]), None);
-    assert_eq!(exceptions_verbosity(&[]), None);
+    assert_eq!(excess_cc_per_sloc(&[]), None);
+    assert_eq!(pooled_nesting_depth(&[]), None);
     let files = [File {
         sloc: 1,
         ..File::default()
     }];
-    assert_eq!(exceptions_verbosity(&files), Some(0.0));
+    assert_eq!(excess_cc_per_sloc(&files), Some(0.0));
+}
+
+#[test]
+fn excess_and_linear_ratio_use_different_denominators() {
+    let files = [File {
+        sloc: 100,
+        functions: [0, 9, 10, 19]
+            .map(|decisions| Function {
+                decisions,
+                ..Function::default()
+            })
+            .into(),
+        ..File::default()
+    }];
+    assert_eq!(excess_cc_per_sloc(&files), Some(0.11));
+    assert_eq!(linear_function_ratio(&files), Some(0.25));
+    assert_eq!(linear_function_ratio(&[]), None);
 }

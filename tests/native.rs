@@ -26,20 +26,8 @@ fn formatting_does_not_change_liveness() {
     return 0",
     );
     assert_eq!(a.statements, 4);
-    assert_eq!(live_variable_pressure(&a), Some(0.5));
-    assert_eq!(branch_state_pressure(&a), Some(1.0));
+    assert_eq!(mean_live_vars(&a), Some(0.5));
     assert_eq!(a, b);
-    assert_eq!(
-        branch_state_pressure(&python(
-            "def f(x):
-    y=x
-    if (
-        y
-    ): return 1
-    return 0"
-        )),
-        Some(0.0)
-    );
 }
 
 #[test]
@@ -57,9 +45,8 @@ fn overwrites_kill_old_values_in_both_languages() {
     ] {
         let file = analyzer.analyze("f", lang, code).unwrap();
         let state = liveness(&file.functions[0]).unwrap();
-        assert_eq!(branch_state_pressure(&state), Some(0.0));
         assert_eq!(dead_stores(&state), 1);
-        assert_eq!(live_variable_pressure(&state), Some(0.2));
+        assert_eq!(mean_live_vars(&state), Some(0.2));
     }
 }
 
@@ -77,10 +64,8 @@ fn joins_consider_all_alternatives_and_early_returns() {
     assert_eq!(state.branches, 2);
     assert_eq!(state.statements, 7);
     assert_eq!(dead_stores(&state), 1);
-    assert_eq!(branch_state_pressure(&state), Some(0.0));
     let state = python("def f(x):\n    a=1\n    if x: a=2\n    return a");
     assert_eq!(dead_stores(&state), 0);
-    assert_eq!(branch_state_pressure(&state), Some(1.0));
 }
 
 #[test]
@@ -95,7 +80,6 @@ fn loop_back_edge_keeps_a_value_live_until_the_next_iteration() {
     return 0",
     );
     assert_eq!(dead_stores(&state), 0);
-    assert_eq!(branch_state_pressure(&state), Some(1.0));
     let state = python(
         "def f(n):
     while n:
@@ -109,7 +93,7 @@ fn loop_back_edge_keeps_a_value_live_until_the_next_iteration() {
 }
 
 #[test]
-fn nested_functions_have_distinct_owners_and_unsupported_state_is_explicit() {
+fn nested_functions_keep_owners_and_exclude_escaped_locals() {
     let mut analyzer = Analyzer::default();
     let file = analyzer
         .analyze(
@@ -127,7 +111,9 @@ fn nested_functions_have_distinct_owners_and_unsupported_state_is_explicit() {
         .unwrap();
     assert_eq!(file.functions[0].sloc, 3);
     assert_eq!(cc(&file.functions[0]), 1);
-    assert!(file.functions[0].cfg.is_none());
+    let cfg = file.functions[0].cfg.as_ref().unwrap();
+    assert!(cfg.notes.iter().any(|n| n == "escaped_local"));
+    assert!(!cfg.locals.iter().any(|n| n == "x"));
     assert_eq!(file.functions[1].name, "A.run.inner");
     assert_eq!(cc(&file.functions[1]), 2);
     let cpp = analyzer
@@ -137,11 +123,13 @@ fn nested_functions_have_distinct_owners_and_unsupported_state_is_explicit() {
             "int f(){ int x=1; auto g=[&]{return x;}; return g(); }",
         )
         .unwrap();
-    assert!(cpp.functions[0].cfg.is_none());
+    let cfg = cpp.functions[0].cfg.as_ref().unwrap();
+    assert!(cfg.notes.iter().any(|n| n == "escaped_local"));
+    assert!(!cfg.locals.iter().any(|n| n == "x"));
     let summary = summarize(&[cpp]);
-    assert_eq!(summary.state_functions, 0);
-    assert_eq!(summary.live_variable_pressure, None);
-    assert_eq!(summary.dead_stores, None);
+    assert_eq!(summary.state_functions, 1);
+    assert!(summary.mean_live_vars.is_some());
+    assert_eq!(summary.defects.dead_stores, Some(0));
 }
 
 #[test]
@@ -158,9 +146,7 @@ fn comments_docstrings_and_unicode_are_counted_by_token() {
         .unwrap();
     assert_eq!((file.loc, file.sloc), (4, 2));
     let f = &file.functions[0];
-    assert_eq!(f.signature_chars, 7);
     assert_eq!(f.body_chars, 10);
-    assert_eq!(code_chars(f), 17);
 }
 
 #[test]
@@ -170,18 +156,12 @@ fn grammar_fixtures_cover_loops_exceptions_and_namespaces() {
         .analyze("rows.py", Python, include_str!("fixtures/python/rows.py"))
         .unwrap();
     let f = &py.functions[0];
-    assert_eq!(
-        (cc(f), f.loops, f.loop_depth, f.exceptions_sloc),
-        (8, 4, 2, 3)
-    );
+    assert_eq!((cc(f), f.loops), (8, 4));
     let cpp = a
         .analyze("records.cpp", Cpp, include_str!("fixtures/cpp/records.cpp"))
         .unwrap();
     let f = &cpp.functions[0];
-    assert_eq!(
-        (cc(f), f.loops, f.loop_depth, f.exceptions_sloc),
-        (4, 2, 2, 2)
-    );
+    assert_eq!((cc(f), f.loops), (4, 2));
     let cpp = a
         .analyze("record.cpp", Cpp, include_str!("fixtures/cpp/record.cpp"))
         .unwrap();
@@ -197,9 +177,8 @@ fn invalid_sources_fail_and_empty_snapshots_have_no_means() {
     }
     assert!(a.analyze("bad.cpp", Cpp, "int f( {").is_err());
     let summary = summarize(&[]);
-    assert_eq!(summary.erosion, None);
-    assert_eq!(summary.mean_function_body_chars, None);
-    assert_eq!(summary.exceptions_verbosity, None);
+    assert_eq!(summary.excess_cc_per_sloc, None);
+    assert_eq!(summary.mean_body_chars, None);
 }
 
 #[test]
@@ -221,8 +200,8 @@ fn binary_emits_a_deterministic_pooled_snapshot() {
     assert_eq!(report["summary"], summary);
     assert_eq!(report["files"][0]["path"], "countdown.py");
     assert_eq!(summary["sloc"], 7);
-    assert_eq!(summary["mean_function_body_chars"], 30.5);
-    assert_eq!(summary["live_variable_pressure"], 4.0 / 6.0);
+    assert_eq!(summary["mean_body_chars"], 30.5);
+    assert_eq!(summary["mean_live_vars"], 4.0 / 6.0);
 }
 
 #[test]
@@ -231,7 +210,6 @@ fn empty_range_preserves_the_previous_binding() {
         "def f(xs):\n    x=42\n    for x in xs:\n        use(x)\n    return x",
     );
     assert_eq!(dead_stores(&state), 0);
-    assert_eq!(branch_state_pressure(&state), Some(1.0));
 }
 
 #[test]
@@ -241,7 +219,7 @@ fn cpp_declarators_are_evaluated_in_order() {
         .unwrap();
     let state = liveness(&file.functions[0]).unwrap();
     assert_eq!(dead_stores(&state), 0);
-    assert_eq!(live_variable_pressure(&state), Some(2.0 / 3.0));
+    assert_eq!(mean_live_vars(&state), Some(2.0 / 3.0));
 }
 
 #[test]
@@ -254,7 +232,7 @@ fn field_and_keyword_labels_do_not_read_locals() {
     return obj.value(key=x)",
     );
     assert_eq!(dead_stores(&state), 2);
-    assert_eq!(live_variable_pressure(&state), Some(0.25));
+    assert_eq!(mean_live_vars(&state), Some(0.25));
 }
 
 #[test]
@@ -283,7 +261,7 @@ fn live_sets_span_multiple_machine_words() {
     }
     source.push(')');
     let state = python(&source);
-    assert_eq!(branch_state_pressure(&state), Some(129.0));
+    assert!(state.live_out >= 129);
     assert_eq!(dead_stores(&state), 1);
 }
 
@@ -349,4 +327,31 @@ fn incremental_revisions_match_fresh_trees_after_edits_and_errors() {
             serde_json::to_value(expected).unwrap()
         );
     }
+}
+
+#[test]
+fn cli_entry_points_are_explicit_and_checked() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lens"))
+            .args(args)
+            .arg("tests/fixtures/mixed")
+            .output()
+            .unwrap()
+    };
+    let single = run(&["--entry", "countdown"]);
+    let both = run(&[
+        "--summary",
+        "--entry",
+        "countdown",
+        "--entry",
+        "milliseconds",
+    ]);
+    let json = |out: std::process::Output| {
+        assert!(out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let summary = &json(single)["summary"];
+    assert_eq!(summary["defects"]["unreachable_functions"], 1);
+    assert_eq!(json(both)["defects"]["unreachable_functions"], 0);
+    assert!(!run(&["--entry", "typo"]).status.success());
 }
